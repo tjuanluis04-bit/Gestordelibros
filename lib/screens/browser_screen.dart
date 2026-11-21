@@ -5,7 +5,10 @@ import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
 import '../services/file_ops.dart';
+import '../services/shortcuts.dart';
+import '../services/volumes.dart';
 import '../widgets/book_actions.dart';
+import '../widgets/category_sheet.dart';
 import 'reader_screen.dart';
 
 Color extColor(String ext) {
@@ -29,7 +32,8 @@ class BrowserScreen extends StatefulWidget {
 }
 
 class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserver {
-  String _dir = storageRoot;
+  bool _sdTab = false;
+  String _dir = Volumes.internalRoot;
   bool? _access;
   bool _loading = false;
   String? _error;
@@ -37,12 +41,18 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   SortMode _sort = SortMode.name;
   bool _searching = false;
   final _query = TextEditingController();
+  int _token = 0;
+  List<String> _shortcuts = [];
+
+  String? get _root => _sdTab ? Volumes.sd?.root : Volumes.internalRoot;
+  bool get _atRoot => _root == null || p.equals(_dir, _root!);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _checkAccess();
+    _loadShortcuts();
   }
 
   @override
@@ -55,6 +65,11 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && _access != true) _checkAccess();
+  }
+
+  Future<void> _loadShortcuts() async {
+    final l = await ShortcutStore.load();
+    if (mounted) setState(() => _shortcuts = l);
   }
 
   Future<void> _checkAccess() async {
@@ -71,19 +86,28 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   }
 
   Future<void> _load() async {
+    final token = ++_token;
+    if (_root == null) {
+      setState(() {
+        _entries = [];
+        _loading = false;
+      });
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final r = await FileOps.list(_dir, _sort);
-      if (!mounted) return;
+      if (!mounted || token != _token) return;
       setState(() {
         _entries = r;
         _loading = false;
       });
+      _computeCounts(token, r.where((e) => e.isDir).toList());
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || token != _token) return;
       setState(() {
         _entries = [];
         _loading = false;
@@ -92,17 +116,59 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     }
   }
 
+  /// Cuenta libros (directos y en subcarpetas) poco a poco, sin bloquear la lista.
+  Future<void> _computeCounts(int token, List<Entry> dirs) async {
+    const batch = 3;
+    for (var i = 0; i < dirs.length; i += batch) {
+      if (token != _token || !mounted) return;
+      final chunk = dirs.skip(i).take(batch).toList();
+      await Future.wait(chunk.map((d) async {
+        final isAndroidDir = d.name == 'Android' && _root != null && p.equals(p.dirname(d.path), _root!);
+        final c = isAndroidDir ? Counts(0, 0) : await FileOps.countTree(d.path);
+        d.direct = c.direct;
+        d.nested = c.nested;
+        d.counted = true;
+      }));
+      if (token != _token || !mounted) return;
+      setState(() {});
+    }
+  }
+
   void _goTo(String dir) {
+    final sd = Volumes.of(dir).isSd;
     _query.clear();
     setState(() {
+      _sdTab = sd;
       _dir = dir;
       _searching = false;
     });
     _load();
   }
 
+  void _switchTab(bool sd) {
+    if (sd == _sdTab) return;
+    setState(() {
+      _sdTab = sd;
+      _dir = (sd ? Volumes.sd?.root : null) ?? Volumes.internalRoot;
+      _query.clear();
+      _searching = false;
+    });
+    _load();
+  }
+
+  Future<void> _redetectSd() async {
+    await Volumes.init();
+    if (!mounted) return;
+    setState(() {});
+    final sd = Volumes.sd;
+    if (sd != null) {
+      _dir = sd.root;
+      _load();
+    }
+  }
+
   void _up() {
-    if (_dir != storageRoot) _goTo(p.dirname(_dir));
+    if (!_atRoot) _goTo(p.dirname(_dir));
   }
 
   List<Entry> get _visible {
@@ -132,11 +198,86 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     }
   }
 
+  // ── carpetas ──
+  Future<void> _newFolder() async {
+    if (await createFolder(context, _dir) != null) _load();
+  }
+
+  Future<void> _folderMenu(Entry e) async {
+    final isShortcut = _shortcuts.any((s) => p.equals(s, e.path));
+    final cs = Theme.of(context).colorScheme;
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(Icons.folder_rounded, color: cs.primary),
+              title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            const Divider(height: 1),
+            ListTile(
+                leading: const Icon(Icons.label_outline_rounded),
+                title: const Text('Categorizar'),
+                onTap: () => Navigator.pop(ctx, 'cat')),
+            ListTile(
+                leading: Icon(isShortcut ? Icons.bookmark_remove_outlined : Icons.bolt_rounded),
+                title: Text(isShortcut ? 'Quitar de atajos' : 'Añadir a atajos'),
+                onTap: () => Navigator.pop(ctx, 'shortcut')),
+            ListTile(
+                leading: const Icon(Icons.edit_rounded),
+                title: const Text('Renombrar'),
+                onTap: () => Navigator.pop(ctx, 'rename')),
+            ListTile(
+                leading: Icon(Icons.delete_outline_rounded, color: cs.error),
+                title: Text('Eliminar', style: TextStyle(color: cs.error)),
+                onTap: () => Navigator.pop(ctx, 'delete')),
+          ],
+        ),
+      ),
+    );
+    if (action == null || !mounted) return;
+    switch (action) {
+      case 'cat':
+        await showCategorizeSheet(context, e.path);
+      case 'shortcut':
+        if (isShortcut) {
+          await ShortcutStore.remove(e.path);
+        } else {
+          await ShortcutStore.add(e.path);
+        }
+        await _loadShortcuts();
+      case 'rename':
+        if (await renameFolder(context, e.path) != null) {
+          await _loadShortcuts();
+          _load();
+        }
+      case 'delete':
+        if (await deleteFolder(context, e.path)) {
+          await _loadShortcuts();
+          _load();
+        }
+    }
+  }
+
+  Future<void> _addShortcut(String path) async {
+    await ShortcutStore.add(path);
+    await _loadShortcuts();
+  }
+
+  Future<void> _removeShortcut(String path) async {
+    await ShortcutStore.remove(path);
+    await _loadShortcuts();
+  }
+
+  // ── UI ──
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return PopScope(
-      canPop: _dir == storageRoot && !_searching,
+      canPop: _atRoot && !_searching,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
         if (_searching) {
@@ -155,8 +296,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                   onChanged: (_) => setState(() {}),
                   decoration: const InputDecoration(hintText: 'Buscar en esta carpeta…', border: InputBorder.none),
                 )
-              : Text(_dir == storageRoot ? 'Mis libros' : p.basename(_dir), overflow: TextOverflow.ellipsis),
-          leading: _dir != storageRoot && !_searching
+              : Text(_atRoot ? 'Mis libros' : p.basename(_dir), overflow: TextOverflow.ellipsis),
+          leading: !_atRoot && !_searching
               ? IconButton(icon: const Icon(Icons.arrow_back_rounded), onPressed: _up)
               : null,
           actions: [
@@ -184,6 +325,13 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             ),
           ],
         ),
+        floatingActionButton: (_access == true && _root != null)
+            ? FloatingActionButton(
+                onPressed: _newFolder,
+                tooltip: 'Nueva carpeta',
+                child: const Icon(Icons.create_new_folder_rounded),
+              )
+            : null,
         body: _body(cs),
       ),
     );
@@ -194,10 +342,56 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     if (_access == false) return _permissionView(cs);
     return Column(
       children: [
-        _breadcrumb(cs),
-        if (_dir == storageRoot) _shortcuts(),
-        Expanded(child: _list(cs)),
+        _tabs(),
+        if (_root != null) ...[
+          _breadcrumb(cs),
+          _shortcutsRow(),
+        ],
+        Expanded(child: _root == null ? _noSdView(cs) : _list(cs)),
       ],
+    );
+  }
+
+  Widget _tabs() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<bool>(
+          showSelectedIcon: false,
+          segments: const [
+            ButtonSegment(value: false, icon: Icon(Icons.smartphone_rounded), label: Text('Interno')),
+            ButtonSegment(value: true, icon: Icon(Icons.sd_card_rounded), label: Text('Tarjeta SD')),
+          ],
+          selected: {_sdTab},
+          onSelectionChanged: (s) => _switchTab(s.first),
+        ),
+      ),
+    );
+  }
+
+  Widget _noSdView(ColorScheme cs) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.sd_card_alert_outlined, size: 64, color: cs.outline),
+            const SizedBox(height: 12),
+            Text('No se detectó una tarjeta SD', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 6),
+            Text('Inserta o monta la tarjeta y vuelve a buscar.',
+                textAlign: TextAlign.center, style: TextStyle(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 16),
+            FilledButton.tonalIcon(
+              onPressed: _redetectSd,
+              icon: const Icon(Icons.refresh_rounded),
+              label: const Text('Buscar de nuevo'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -230,12 +424,14 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   }
 
   Widget _breadcrumb(ColorScheme cs) {
-    final rel = _dir == storageRoot ? <String>[] : p.split(p.relative(_dir, from: storageRoot));
-    Widget chip(String label, VoidCallback onTap, {bool last = false, IconData? icon}) => Padding(
+    final root = _root!;
+    final rel = p.equals(_dir, root) ? <String>[] : p.split(p.relative(_dir, from: root));
+    final label = _sdTab ? 'Tarjeta SD' : 'Almacenamiento';
+    Widget chip(String text, VoidCallback onTap, {bool last = false, IconData? icon}) => Padding(
           padding: const EdgeInsets.only(right: 4),
           child: ActionChip(
             avatar: icon != null ? Icon(icon, size: 16) : null,
-            label: Text(label),
+            label: Text(text),
             onPressed: last ? null : onTap,
             side: BorderSide.none,
             backgroundColor: last ? cs.primaryContainer : cs.surfaceContainerHigh,
@@ -252,12 +448,13 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             constraints: BoxConstraints(minWidth: c.maxWidth - 24),
             child: Row(
               children: [
-                chip('Almacenamiento', () => _goTo(storageRoot), last: rel.isEmpty, icon: Icons.smartphone_rounded),
+                chip(label, () => _goTo(root),
+                    last: rel.isEmpty, icon: _sdTab ? Icons.sd_card_rounded : Icons.smartphone_rounded),
                 for (var i = 0; i < rel.length; i++) ...[
                   Icon(Icons.chevron_right_rounded, size: 18, color: cs.onSurfaceVariant),
                   chip(
                     rel[i],
-                    () => _goTo(p.joinAll([storageRoot, ...rel.sublist(0, i + 1)])),
+                    () => _goTo(p.joinAll([root, ...rel.sublist(0, i + 1)])),
                     last: i == rel.length - 1,
                   ),
                 ],
@@ -269,25 +466,51 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     );
   }
 
-  Widget _shortcuts() {
+  Widget _shortcutsRow() {
     const names = ['Download', 'Documents', 'Books', 'Documentos'];
-    final found = names.where((n) => Directory(p.join(storageRoot, n)).existsSync()).toList();
-    if (found.isEmpty) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: Wrap(
-          spacing: 8,
-          children: [
-            for (final n in found)
-              ActionChip(
+    final defaults = [
+      for (final n in names)
+        if (Directory(p.join(Volumes.internalRoot, n)).existsSync()) p.join(Volumes.internalRoot, n),
+    ];
+    final custom = _shortcuts.where((s) => !defaults.contains(s) && Directory(s).existsSync()).toList();
+    final canAdd = !_atRoot && !defaults.contains(_dir) && !custom.contains(_dir);
+    if (defaults.isEmpty && custom.isEmpty && !canAdd) return const SizedBox.shrink();
+    return SizedBox(
+      height: 44,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        children: [
+          for (final d in defaults)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ActionChip(
                 avatar: const Icon(Icons.bolt_rounded, size: 16),
-                label: Text(n),
-                onPressed: () => _goTo(p.join(storageRoot, n)),
+                label: Text(p.basename(d)),
+                onPressed: () => _goTo(d),
               ),
-          ],
-        ),
+            ),
+          for (final d in custom)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: InputChip(
+                avatar: const Icon(Icons.star_rounded, size: 16),
+                label: Text(p.basename(d)),
+                onPressed: () => _goTo(d),
+                onDeleted: () => _removeShortcut(d),
+                deleteIconColor: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          if (canAdd)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ActionChip(
+                avatar: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Atajo aquí'),
+                onPressed: () => _addShortcut(_dir),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -325,7 +548,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       onRefresh: _load,
       child: ListView.builder(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 24),
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 88),
         itemCount: items.length + 1,
         itemBuilder: (_, i) {
           if (i == 0) {
@@ -338,7 +561,12 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             );
           }
           final e = items[i - 1];
-          return _EntryTile(entry: e, onTap: () => _open(e), onAction: (a) => _onAction(a, e));
+          return _EntryTile(
+            entry: e,
+            onTap: () => _open(e),
+            onLongPress: e.isDir ? () => _folderMenu(e) : null,
+            onAction: (a) => _onAction(a, e),
+          );
         },
       ),
     );
@@ -348,11 +576,26 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
 class _EntryTile extends StatelessWidget {
   final Entry entry;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final void Function(String) onAction;
-  const _EntryTile({required this.entry, required this.onTap, required this.onAction});
+  const _EntryTile({required this.entry, required this.onTap, required this.onLongPress, required this.onAction});
+
+  String _plural(int n) => '$n ${n == 1 ? 'libro' : 'libros'}';
+
+  String _subtitle() {
+    if (!entry.isDir) return '${formatSize(entry.size)} · ${formatDate(entry.modified)}';
+    if (!entry.counted) return 'Carpeta';
+    final d = entry.direct, n = entry.nested;
+    if (d > 0 && n > 0) return '${_plural(d)} · $n en subcarpetas';
+    if (d > 0) return _plural(d);
+    if (n > 0) return '${_plural(n)} en subcarpetas';
+    return 'Sin libros';
+  }
 
   Widget _folderLeading(ColorScheme cs) {
-    final has = entry.bookCount > 0;
+    final total = entry.direct + entry.nested;
+    final has = entry.counted && total > 0;
+    final directHas = entry.counted && entry.direct > 0;
     final color = has ? cs.primary : cs.outline;
     return SizedBox(
       width: 46,
@@ -379,13 +622,17 @@ class _EntryTile extends StatelessWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 5),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: cs.tertiary,
+                  color: directHas ? cs.tertiary : cs.tertiaryContainer,
                   borderRadius: BorderRadius.circular(11),
                   border: Border.all(color: cs.surfaceContainerLow, width: 2),
                 ),
                 child: Text(
-                  entry.bookCount > 99 ? '99+' : '${entry.bookCount}',
-                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: cs.onTertiary),
+                  total > 99 ? '99+' : '$total',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    color: directHas ? cs.onTertiary : cs.onTertiaryContainer,
+                  ),
                 ),
               ),
             ),
@@ -406,6 +653,7 @@ class _EntryTile extends StatelessWidget {
         child: InkWell(
           borderRadius: BorderRadius.circular(18),
           onTap: onTap,
+          onLongPress: onLongPress,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
             child: Row(
@@ -436,7 +684,7 @@ class _EntryTile extends StatelessWidget {
                           style: Theme.of(context).textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600)),
                       const SizedBox(height: 2),
                       Text(
-                        entry.isDir ? (entry.bookCount > 0 ? '${entry.bookCount} ${entry.bookCount == 1 ? 'libro' : 'libros'}' : 'Sin libros') : '${formatSize(entry.size)} · ${formatDate(entry.modified)}',
+                        _subtitle(),
                         style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.onSurfaceVariant),
                       ),
                     ],

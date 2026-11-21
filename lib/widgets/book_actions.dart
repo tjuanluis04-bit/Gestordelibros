@@ -3,8 +3,12 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
+import '../services/categories.dart';
 import '../services/file_ops.dart';
+import '../services/shortcuts.dart';
+import '../services/volumes.dart';
 import 'move_sheet.dart';
+import 'prompt_dialog.dart';
 
 void showSnack(BuildContext context, String msg, {bool error = false}) {
   final cs = Theme.of(context).colorScheme;
@@ -13,18 +17,22 @@ void showSnack(BuildContext context, String msg, {bool error = false}) {
     ..showSnackBar(SnackBar(
       content: Text(msg, style: error ? TextStyle(color: cs.onError) : null),
       backgroundColor: error ? cs.error : null,
+      duration: Duration(seconds: error ? 6 : 3),
     ));
 }
 
 /// Devuelve la nueva ruta o null si no hubo cambios.
-Future<String?> renameBook(BuildContext context, String path) async {
+/// [beforeRename] se ejecuta tras elegir el nombre y antes de tocar el archivo
+/// (el visor lo usa para soltar el archivo).
+Future<String?> renameBook(BuildContext context, String path, {Future<void> Function()? beforeRename}) async {
   final base = p.basenameWithoutExtension(path);
   final result = await showDialog<String>(
     context: context,
-    builder: (_) => _RenameDialog(initial: base, ext: p.extension(path)),
+    builder: (_) => _RenameDialog(initial: base, ext: p.extension(path), fat: Volumes.of(path).isSd),
   );
   if (result == null || result.trim() == base || !context.mounted) return null;
   try {
+    await beforeRename?.call();
     final np = await FileOps.rename(path, result);
     if (context.mounted) showSnack(context, 'Renombrado');
     return np;
@@ -35,13 +43,15 @@ Future<String?> renameBook(BuildContext context, String path) async {
 }
 
 /// Devuelve la nueva ruta o null si se canceló / falló.
-Future<String?> moveBook(BuildContext context, String path) async {
+Future<String?> moveBook(BuildContext context, String path, {Future<void> Function()? beforeMove}) async {
   final dest = await showMoveSheet(context, filePath: path);
   if (dest == null || !context.mounted) return null;
   try {
+    await beforeMove?.call();
     final np = await FileOps.move(path, dest);
     if (context.mounted) {
-      showSnack(context, 'Movido a ${dest == storageRoot ? 'Almacenamiento interno' : p.basename(dest)}');
+      final v = Volumes.of(dest);
+      showSnack(context, 'Movido a ${p.equals(dest, v.root) ? v.name : p.basename(dest)}');
     }
     return np;
   } catch (e) {
@@ -79,6 +89,84 @@ Future<bool> deleteBook(BuildContext context, String path) async {
   }
 }
 
+// ───────────────────────── Carpetas ─────────────────────────
+
+Future<String?> createFolder(BuildContext context, String parent) async {
+  final name = await showDialog<String>(
+    context: context,
+    builder: (_) => PromptDialog(
+      title: 'Nueva carpeta',
+      label: 'Nombre',
+      action: 'Crear',
+      fileName: true,
+      fat: Volumes.of(parent).isSd,
+    ),
+  );
+  if (name == null || !context.mounted) return null;
+  try {
+    final path = await FileOps.createDir(parent, name);
+    if (context.mounted) showSnack(context, 'Carpeta creada');
+    return path;
+  } catch (e) {
+    if (context.mounted) showSnack(context, errorText(e), error: true);
+    return null;
+  }
+}
+
+Future<String?> renameFolder(BuildContext context, String path) async {
+  final base = p.basename(path);
+  final result = await showDialog<String>(
+    context: context,
+    builder: (_) => _RenameDialog(initial: base, ext: '', fat: Volumes.of(path).isSd),
+  );
+  if (result == null || result.trim() == base || !context.mounted) return null;
+  try {
+    final np = await FileOps.renameDir(path, result);
+    await CategoryStore.replacePath(path, np);
+    await ShortcutStore.replacePath(path, np);
+    if (context.mounted) showSnack(context, 'Carpeta renombrada');
+    return np;
+  } catch (e) {
+    if (context.mounted) showSnack(context, errorText(e), error: true);
+    return null;
+  }
+}
+
+Future<bool> deleteFolder(BuildContext context, String path) async {
+  final cs = Theme.of(context).colorScheme;
+  final empty = await FileOps.isEmptyDir(path);
+  if (!context.mounted) return false;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: Icon(Icons.folder_delete_outlined, color: cs.error, size: 32),
+      title: const Text('¿Eliminar carpeta?'),
+      content: Text(empty
+          ? '“${p.basename(path)}” está vacía y se eliminará.'
+          : '“${p.basename(path)}” NO está vacía: se borrará con todo su contenido de forma permanente.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Eliminar'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true || !context.mounted) return false;
+  try {
+    await FileOps.deleteDir(path);
+    await CategoryStore.removePath(path);
+    await ShortcutStore.remove(path);
+    if (context.mounted) showSnack(context, 'Carpeta eliminada');
+    return true;
+  } catch (e) {
+    if (context.mounted) showSnack(context, errorText(e), error: true);
+    return false;
+  }
+}
+
 // ───────────────────────── Renombrar ─────────────────────────
 
 const _symbols = [
@@ -89,7 +177,8 @@ const _symbols = [
 class _RenameDialog extends StatefulWidget {
   final String initial;
   final String ext;
-  const _RenameDialog({required this.initial, required this.ext});
+  final bool fat;
+  const _RenameDialog({required this.initial, required this.ext, required this.fat});
 
   @override
   State<_RenameDialog> createState() => _RenameDialogState();
@@ -99,9 +188,8 @@ class _RenameDialogState extends State<_RenameDialog> {
   late final TextEditingController _c = TextEditingController(text: widget.initial)
     ..selection = TextSelection.collapsed(offset: widget.initial.length);
 
-  String? get _error => _c.text.isEmpty ? null : FileOps.validateName(_c.text);
-  bool get _canSave =>
-      _c.text.trim().isNotEmpty && _error == null && _c.text.trim() != widget.initial;
+  String? get _error => _c.text.isEmpty ? null : FileOps.validateName(_c.text, fat: widget.fat);
+  bool get _canSave => _c.text.trim().isNotEmpty && _error == null && _c.text.trim() != widget.initial;
 
   @override
   void dispose() {
@@ -143,7 +231,7 @@ class _RenameDialogState extends State<_RenameDialog> {
               },
               decoration: InputDecoration(
                 labelText: 'Nombre',
-                suffixText: widget.ext,
+                suffixText: widget.ext.isEmpty ? null : widget.ext,
                 errorText: _error,
                 border: const OutlineInputBorder(),
               ),
@@ -173,4 +261,3 @@ class _RenameDialogState extends State<_RenameDialog> {
     );
   }
 }
-

@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xml/xml.dart';
 
 import '../services/archive_util.dart';
+import '../widgets/book_header.dart';
 
 // ───────────────────────── Modelo y parser ─────────────────────────
 
@@ -261,6 +262,8 @@ _EpubData _parseEpub(List<int> bytes) {
   return _EpubData(bookId, title, author, cover, chapters, toc);
 }
 
+_EpubData _parseEpubFile(String path) => _parseEpub(File(path).readAsBytesSync());
+
 // ───────────────────────── Vista ─────────────────────────
 
 class EpubBookView extends StatefulWidget {
@@ -273,8 +276,7 @@ class EpubBookView extends StatefulWidget {
 }
 
 class _EpubBookViewState extends State<EpubBookView> {
-  late final Future<_EpubData> _future =
-      File(widget.path).readAsBytes().then((b) => compute(_parseEpub, b));
+  late final Future<_EpubData> _future = compute(_parseEpubFile, widget.path);
   final _scroll = ItemScrollController();
   final _positions = ItemPositionsListener.create();
   List<_Mark> _marks = [];
@@ -459,39 +461,8 @@ class _EpubBookViewState extends State<EpubBookView> {
   }
 
   Widget _header(_EpubData d, BuildContext context) {
-    final tt = Theme.of(context).textTheme;
-    final cs = Theme.of(context).colorScheme;
-    if (d.cover == null && d.title.isEmpty) return const SizedBox.shrink();
-    return Column(
-      children: [
-        if (d.cover != null)
-          Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 460),
-              child: Material(
-                elevation: 6,
-                borderRadius: BorderRadius.circular(12),
-                clipBehavior: Clip.antiAlias,
-                child: Image.memory(
-                  d.cover!,
-                  fit: BoxFit.contain,
-                  cacheWidth: 900,
-                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
-                ),
-              ),
-            ),
-          ),
-        if (d.title.isNotEmpty) ...[
-          const SizedBox(height: 20),
-          Text(d.title, textAlign: TextAlign.center, style: tt.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
-        ],
-        if (d.author.isNotEmpty) ...[
-          const SizedBox(height: 6),
-          Text(d.author, textAlign: TextAlign.center, style: tt.titleMedium?.copyWith(color: cs.onSurfaceVariant)),
-        ],
-        const SizedBox(height: 8),
-      ],
-    );
+    if (d.cover == null && d.title.isEmpty && d.author.isEmpty) return const SizedBox.shrink();
+    return BookHeader(cover: d.cover, title: d.title, author: d.author);
   }
 
   @override

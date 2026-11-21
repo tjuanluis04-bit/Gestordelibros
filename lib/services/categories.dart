@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 class Category {
@@ -33,5 +34,33 @@ class CategoryStore {
   static Future<void> save(List<Category> cats) async {
     final sp = await SharedPreferences.getInstance();
     await sp.setString(_key, jsonEncode(cats.map((c) => c.toJson()).toList()));
+  }
+
+  /// Actualiza las rutas cuando una carpeta se renombra.
+  static Future<void> replacePath(String oldP, String newP) async {
+    final cats = await load();
+    var changed = false;
+    for (final c in cats) {
+      for (var i = 0; i < c.folders.length; i++) {
+        final f = c.folders[i];
+        if (p.equals(f, oldP)) {
+          c.folders[i] = newP;
+          changed = true;
+        } else if (p.isWithin(oldP, f)) {
+          c.folders[i] = p.join(newP, p.relative(f, from: oldP));
+          changed = true;
+        }
+      }
+    }
+    if (changed) await save(cats);
+  }
+
+  /// Quita las rutas cuando una carpeta se elimina.
+  static Future<void> removePath(String path) async {
+    final cats = await load();
+    for (final c in cats) {
+      c.folders.removeWhere((f) => p.equals(f, path) || p.isWithin(path, f));
+    }
+    await save(cats);
   }
 }

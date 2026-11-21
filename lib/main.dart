@@ -2,9 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import 'screens/browser_screen.dart';
+import 'services/volumes.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await Volumes.init();
+  } catch (_) {}
   pdfrxFlutterInitialize();
   // Muestra el error en pantalla en vez de dejar un hueco en blanco.
   ErrorWidget.builder = (details) => Material(

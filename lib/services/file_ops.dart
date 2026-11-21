@@ -3,10 +3,18 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'volumes.dart';
+
 const storageRoot = '/storage/emulated/0';
 const bookExtensions = {'.pdf', '.epub', '.docx', '.txt', '.md'};
 
 enum SortMode { name, date, size }
+
+class Counts {
+  final int direct;
+  final int nested;
+  Counts(this.direct, this.nested);
+}
 
 class Entry {
   final FileSystemEntity entity;
@@ -14,7 +22,9 @@ class Entry {
   final String name;
   final int size;
   final DateTime modified;
-  int bookCount = 0;
+  int direct = 0;
+  int nested = 0;
+  bool counted = false;
 
   Entry(this.entity, this.isDir, this.name, this.size, this.modified);
 
@@ -67,9 +77,6 @@ class FileOps {
       final st = await e.stat();
       out.add(Entry(e, isDir, name, st.size, st.modified));
     }
-    await Future.wait(out.where((e) => e.isDir).map((d) async {
-      d.bookCount = await countBooks(d.path);
-    }));
     out.sort((a, b) {
       if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
       switch (sort) {
@@ -84,15 +91,35 @@ class FileOps {
     return out;
   }
 
-  static Future<int> countBooks(String dir) async {
-    var n = 0;
-    try {
-      await for (final e in Directory(dir).list(followLinks: false)) {
-        final name = p.basename(e.path);
-        if (e is File && !name.startsWith('.') && bookExtensions.contains(p.extension(name).toLowerCase())) n++;
-      }
-    } catch (_) {}
-    return n;
+  /// Cuenta libros directos y en subcarpetas (con tope para no bloquearse en carpetas enormes).
+  static Future<Counts> countTree(String dir, {int maxEntries = 5000, int maxDepth = 8}) async {
+    var direct = 0, nested = 0, visited = 0;
+    final dirs = <String>[dir];
+    final depths = <int>[0];
+    while (dirs.isNotEmpty) {
+      final d = dirs.removeLast();
+      final depth = depths.removeLast();
+      try {
+        await for (final e in Directory(d).list(followLinks: false)) {
+          if (++visited > maxEntries) return Counts(direct, nested);
+          final name = p.basename(e.path);
+          if (name.startsWith('.')) continue;
+          if (e is Directory) {
+            if (depth < maxDepth) {
+              dirs.add(e.path);
+              depths.add(depth + 1);
+            }
+          } else if (e is File && bookExtensions.contains(p.extension(name).toLowerCase())) {
+            if (depth == 0) {
+              direct++;
+            } else {
+              nested++;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+    return Counts(direct, nested);
   }
 
   static Future<bool> hasSubdirs(String dir) async {
@@ -113,26 +140,86 @@ class FileOps {
     return r;
   }
 
-  static String? validateName(String n) {
+  static String? validateName(String n, {bool fat = false}) {
     final t = n.trim();
     if (t.isEmpty) return 'El nombre no puede estar vacío';
     if (t.contains('/') || t.contains('\u0000')) return 'No se permite el carácter “/”';
     if (t == '.' || t == '..') return 'Nombre no válido';
     if (utf8.encode(t).length > 240) return 'Nombre demasiado largo';
+    if (fat) {
+      if (RegExp(r'[\\:*?"<>|]').hasMatch(t)) {
+        return 'La tarjeta SD no admite estos símbolos:  \\ : * ? " < > |';
+      }
+      if (t.endsWith('.')) return 'En la tarjeta SD el nombre no puede terminar en punto';
+    }
     return null;
   }
 
   static Future<String> rename(String path, String newBase) async {
-    final err = validateName(newBase);
+    final err = validateName(newBase, fat: Volumes.of(path).isSd);
     if (err != null) throw FileSystemException(err);
     final target = p.join(p.dirname(path), newBase.trim() + p.extension(path));
     if (target == path) return path;
-    if (await File(target).exists()) {
+    if (await FileSystemEntity.type(target) != FileSystemEntityType.notFound) {
       throw const FileSystemException('Ya existe un archivo con ese nombre');
     }
-    await File(path).rename(target);
+    final f = File(path);
+    try {
+      await f.rename(target);
+    } on FileSystemException catch (e) {
+      // Algunos sistemas de archivos de Android rechazan rename(); copiar y borrar suele funcionar.
+      final reason = e.osError?.message ?? e.message;
+      try {
+        await f.copy(target);
+      } catch (_) {
+        throw FileSystemException('No se pudo renombrar ($reason)');
+      }
+      try {
+        await f.delete();
+      } catch (_) {
+        try {
+          await File(target).delete();
+        } catch (_) {}
+        throw FileSystemException('No se pudo completar el cambio de nombre ($reason)');
+      }
+    }
     return target;
   }
+
+  // ── carpetas ──
+  static Future<String> createDir(String parent, String name) async {
+    final err = validateName(name, fat: Volumes.of(parent).isSd);
+    if (err != null) throw FileSystemException(err);
+    final path = p.join(parent, name.trim());
+    if (await FileSystemEntity.type(path) != FileSystemEntityType.notFound) {
+      throw const FileSystemException('Ya existe un elemento con ese nombre');
+    }
+    await Directory(path).create();
+    return path;
+  }
+
+  static Future<String> renameDir(String path, String newName) async {
+    final err = validateName(newName, fat: Volumes.of(path).isSd);
+    if (err != null) throw FileSystemException(err);
+    final target = p.join(p.dirname(path), newName.trim());
+    if (target == path) return path;
+    if (await FileSystemEntity.type(target) != FileSystemEntityType.notFound) {
+      throw const FileSystemException('Ya existe un elemento con ese nombre');
+    }
+    await Directory(path).rename(target);
+    return target;
+  }
+
+  static Future<bool> isEmptyDir(String path) async {
+    try {
+      await for (final _ in Directory(path).list(followLinks: false)) {
+        return false;
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  static Future<void> deleteDir(String path) => Directory(path).delete(recursive: true);
 
   static Future<String> _unique(String target) async {
     if (!await File(target).exists()) return target;

@@ -2,11 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../readers/docx_view.dart';
 import '../readers/epub_view.dart';
 import '../readers/text_view.dart';
 import '../widgets/book_actions.dart';
+import '../widgets/book_header.dart';
 
 class ReaderScreen extends StatefulWidget {
   final List<String> paths;
@@ -21,9 +23,30 @@ class _ReaderScreenState extends State<ReaderScreen> {
   late final List<String> _paths = List.of(widget.paths);
   late int _i = widget.index;
   double _font = 17;
+  bool _busy = false;
+  bool _hideViewer = false;
+
+  // Velocidad (inercia) del scroll en PDF
+  static const _frictions = [0.01, 0.05, 0.15, 0.3, 0.5];
+  static const _speedLabels = ['Normal', 'Rápido', 'Muy rápido', 'Súper rápido', 'Máximo'];
+  int _speed = 2;
 
   String get _path => _paths[_i];
   String get _ext => p.extension(_path).toLowerCase();
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPrefs();
+  }
+
+  Future<void> _loadPrefs() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final v = sp.getInt('pdf_speed');
+      if (v != null && v >= 0 && v < _frictions.length && mounted) setState(() => _speed = v);
+    } catch (_) {}
+  }
 
   void _go(int d) {
     final n = _i + d;
@@ -42,8 +65,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
     });
   }
 
-  bool _busy = false;
-
   Future<void> _guard(Future<void> Function() task) async {
     if (_busy) return;
     HapticFeedback.selectionClick();
@@ -55,13 +76,31 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
+  /// Suelta el archivo (cierra el visor) antes de renombrar o mover.
+  Future<void> _release() async {
+    if (!mounted) return;
+    setState(() => _hideViewer = true);
+    await Future.delayed(const Duration(milliseconds: 200));
+  }
+
   Future<void> _rename() => _guard(() async {
-        final np = await renameBook(context, _path);
-        if (np != null && mounted) setState(() => _paths[_i] = np);
+        final np = await renameBook(context, _path, beforeRename: _release);
+        if (!mounted) return;
+        setState(() {
+          if (np != null) _paths[_i] = np;
+          _hideViewer = false;
+        });
       });
 
   Future<void> _move() => _guard(() async {
-        if (await moveBook(context, _path) != null && mounted) _removeCurrent();
+        final np = await moveBook(context, _path, beforeMove: _release);
+        if (!mounted) return;
+        if (np != null) {
+          setState(() => _hideViewer = false);
+          _removeCurrent();
+        } else {
+          setState(() => _hideViewer = false);
+        }
       });
 
   Future<void> _delete() => _guard(() async {
@@ -105,21 +144,60 @@ class _ReaderScreenState extends State<ReaderScreen> {
     );
   }
 
+  void _speedSheet() {
+    var tmp = _speed;
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setSheet) => Padding(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('Velocidad del scroll en PDF', style: Theme.of(ctx).textTheme.titleMedium),
+              const SizedBox(height: 4),
+              Text(_speedLabels[tmp], style: Theme.of(ctx).textTheme.bodyMedium),
+              Slider(
+                value: tmp.toDouble(),
+                min: 0,
+                max: 4,
+                divisions: 4,
+                label: _speedLabels[tmp],
+                onChanged: (v) => setSheet(() => tmp = v.round()),
+                onChangeEnd: (v) async {
+                  final n = v.round();
+                  setState(() => _speed = n);
+                  try {
+                    final sp = await SharedPreferences.getInstance();
+                    await sp.setInt('pdf_speed', n);
+                  } catch (_) {}
+                },
+              ),
+              Text('Más alto = el deslizamiento recorre más distancia.',
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: Theme.of(ctx).colorScheme.onSurfaceVariant)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _book() {
-    final key = ValueKey(_path);
+    if (_hideViewer) return const Center(child: CircularProgressIndicator());
     switch (_ext) {
       case '.pdf':
         return PdfViewer.file(
           _path,
-          key: key,
-          params: PdfViewerParams(interactionEndFrictionCoefficient: 0.01),
+          key: ValueKey('$_path|$_speed'),
+          params: PdfViewerParams(interactionEndFrictionCoefficient: _frictions[_speed]),
         );
       case '.epub':
-        return EpubBookView(key: key, path: _path, fontSize: _font);
+        return EpubBookView(key: ValueKey(_path), path: _path, fontSize: _font);
       case '.docx':
-        return DocxView(key: key, path: _path, fontSize: _font);
+        return DocxView(key: ValueKey(_path), path: _path, fontSize: _font);
       default:
-        return TextBookView(key: key, path: _path, fontSize: _font);
+        return TextBookView(key: ValueKey(_path), path: _path, fontSize: _font);
     }
   }
 
@@ -127,12 +205,12 @@ class _ReaderScreenState extends State<ReaderScreen> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final tt = Theme.of(context).textTheme;
+    final isPdf = _ext == '.pdf';
     return Scaffold(
       backgroundColor: cs.surface,
       body: SafeArea(
         child: Column(
           children: [
-            // Barra superior propia: siempre visible, aunque el visor falle.
             Material(
               color: cs.surfaceContainer,
               child: SizedBox(
@@ -145,7 +223,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     ),
                     Expanded(
                       child: InkWell(
-                        onTap: _rename,
+                        onTap: _busy ? null : _rename,
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -158,7 +236,13 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         ),
                       ),
                     ),
-                    if (_ext != '.pdf')
+                    if (isPdf)
+                      IconButton(
+                        icon: const Icon(Icons.info_outline_rounded),
+                        tooltip: 'Título y autor',
+                        onPressed: () => showBookInfoSheet(context, _path),
+                      )
+                    else
                       IconButton(icon: const Icon(Icons.text_fields_rounded), tooltip: 'Texto', onPressed: _fontSheet),
                     IconButton.filledTonal(
                       icon: const Icon(Icons.edit_rounded),
@@ -166,8 +250,21 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       onPressed: _busy ? null : _rename,
                     ),
                     PopupMenuButton<String>(
-                      onSelected: (a) => a == 'move' ? _move() : _delete(),
+                      onSelected: (a) {
+                        switch (a) {
+                          case 'speed':
+                            _speedSheet();
+                          case 'move':
+                            _move();
+                          case 'delete':
+                            _delete();
+                        }
+                      },
                       itemBuilder: (_) => [
+                        if (isPdf)
+                          const PopupMenuItem(
+                              value: 'speed',
+                              child: ListTile(leading: Icon(Icons.speed_rounded), title: Text('Velocidad del scroll'))),
                         const PopupMenuItem(
                             value: 'move',
                             child: ListTile(leading: Icon(Icons.drive_file_move_rounded), title: Text('Mover'))),
@@ -197,7 +294,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     Expanded(
                       child: Center(
                         child: TextButton.icon(
-                          onPressed: _rename,
+                          onPressed: _busy ? null : _rename,
                           icon: const Icon(Icons.edit_rounded, size: 18),
                           label: Text('${_i + 1} / ${_paths.length}'),
                         ),
