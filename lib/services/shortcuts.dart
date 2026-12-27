@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'backup.dart';
+
 class ShortcutStore {
   static const _key = 'folder_shortcuts_v1';
 
@@ -20,6 +22,7 @@ class ShortcutStore {
   static Future<void> save(List<String> l) async {
     final sp = await SharedPreferences.getInstance();
     await sp.setString(_key, jsonEncode(l));
+    Backup.autoSave();
   }
 
   static Future<void> add(String path) async {

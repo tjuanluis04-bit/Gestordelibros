@@ -7,8 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../readers/docx_view.dart';
 import '../readers/epub_view.dart';
 import '../readers/text_view.dart';
+import '../services/backup.dart';
 import '../widgets/book_actions.dart';
 import '../widgets/book_header.dart';
+import 'auto_rename_screen.dart';
 
 class ReaderScreen extends StatefulWidget {
   final List<String> paths;
@@ -103,6 +105,21 @@ class _ReaderScreenState extends State<ReaderScreen> {
         }
       });
 
+  Future<void> _autoRename() => _guard(() async {
+        await _release();
+        if (!mounted) return;
+        final map = await Navigator.push<Map<String, String>>(
+          context,
+          MaterialPageRoute(builder: (_) => AutoRenameScreen(paths: [_path])),
+        );
+        if (!mounted) return;
+        setState(() {
+          final np = map?[_path];
+          if (np != null) _paths[_i] = np;
+          _hideViewer = false;
+        });
+      });
+
   Future<void> _delete() => _guard(() async {
         if (await deleteBook(context, _path) && mounted) _removeCurrent();
       });
@@ -171,6 +188,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                   try {
                     final sp = await SharedPreferences.getInstance();
                     await sp.setInt('pdf_speed', n);
+                    Backup.autoSave();
                   } catch (_) {}
                 },
               ),
@@ -252,6 +270,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
                     PopupMenuButton<String>(
                       onSelected: (a) {
                         switch (a) {
+                          case 'auto':
+                            _autoRename();
                           case 'speed':
                             _speedSheet();
                           case 'move':
@@ -261,6 +281,10 @@ class _ReaderScreenState extends State<ReaderScreen> {
                         }
                       },
                       itemBuilder: (_) => [
+                        const PopupMenuItem(
+                            value: 'auto',
+                            child: ListTile(
+                                leading: Icon(Icons.auto_fix_high_rounded), title: Text('Renombrar automático'))),
                         if (isPdf)
                           const PopupMenuItem(
                               value: 'speed',
@@ -287,7 +311,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                 child: Row(
                   children: [
                     FilledButton.tonalIcon(
-                      onPressed: _i > 0 ? () => _go(-1) : null,
+                      onPressed: !_busy && _i > 0 ? () => _go(-1) : null,
                       icon: const Icon(Icons.chevron_left_rounded),
                       label: const Text('Anterior'),
                     ),
@@ -301,7 +325,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                       ),
                     ),
                     FilledButton.tonal(
-                      onPressed: _i < _paths.length - 1 ? () => _go(1) : null,
+                      onPressed: !_busy && _i < _paths.length - 1 ? () => _go(1) : null,
                       child: const Row(mainAxisSize: MainAxisSize.min, children: [
                         Text('Siguiente'),
                         SizedBox(width: 4),

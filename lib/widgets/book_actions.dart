@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../services/categories.dart';
 import '../services/file_ops.dart';
+import '../services/fs_rules.dart';
 import '../services/shortcuts.dart';
 import '../services/volumes.dart';
 import 'move_sheet.dart';
@@ -26,10 +27,9 @@ void showSnack(BuildContext context, String msg, {bool error = false}) {
 /// (el visor lo usa para soltar el archivo).
 Future<String?> renameBook(BuildContext context, String path, {Future<void> Function()? beforeRename}) async {
   final base = p.basenameWithoutExtension(path);
-  final result = await showDialog<String>(
-    context: context,
-    builder: (_) => _RenameDialog(initial: base, ext: p.extension(path), fat: Volumes.of(path).isSd),
-  );
+  await FsRules.probe(p.dirname(path));
+  if (!context.mounted) return null;
+  final result = await askNewName(context, initial: base, ext: p.extension(path), sd: Volumes.of(path).isSd);
   if (result == null || result.trim() == base || !context.mounted) return null;
   try {
     await beforeRename?.call();
@@ -89,9 +89,122 @@ Future<bool> deleteBook(BuildContext context, String path) async {
   }
 }
 
+// ───────────────────────── Varios libros ─────────────────────────
+
+/// Muestra una barra de progreso mientras se procesa cada elemento.
+Future<void> runWithProgress(
+    BuildContext context, String title, int total, Future<void> Function(int i) step) async {
+  final done = ValueNotifier<int>(0);
+  final navigator = Navigator.of(context, rootNavigator: true);
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        title: Text(title),
+        content: ValueListenableBuilder<int>(
+          valueListenable: done,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LinearProgressIndicator(value: total == 0 ? null : v / total),
+              const SizedBox(height: 12),
+              Text('$v de $total'),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  try {
+    for (var i = 0; i < total; i++) {
+      await step(i);
+      done.value = i + 1;
+    }
+  } finally {
+    navigator.pop();
+  }
+}
+
+Future<void> _showErrors(BuildContext context, List<String> errors) => showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('${errors.length} no se pudieron procesar'),
+        content: SingleChildScrollView(child: Text(errors.join('\n\n'))),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cerrar'))],
+      ),
+    );
+
+/// Mueve varios libros a la misma carpeta.
+Future<void> moveBooks(BuildContext context, List<String> paths) async {
+  if (paths.isEmpty) return;
+  final label = paths.length == 1 ? '1 libro' : '${paths.length} libros';
+  final dest = await showMoveSheet(context, filePath: paths.first, label: label);
+  if (dest == null || !context.mounted) return;
+  var moved = 0, skipped = 0;
+  final errors = <String>[];
+  await runWithProgress(context, 'Moviendo…', paths.length, (i) async {
+    final path = paths[i];
+    if (p.equals(p.dirname(path), dest)) {
+      skipped++;
+      return;
+    }
+    try {
+      await FileOps.move(path, dest);
+      moved++;
+    } catch (e) {
+      errors.add('${p.basename(path)}: ${errorText(e)}');
+    }
+  });
+  if (!context.mounted) return;
+  showSnack(context, '$moved movidos${skipped > 0 ? ' · $skipped ya estaban ahí' : ''}');
+  if (errors.isNotEmpty) await _showErrors(context, errors);
+}
+
+/// Borra varios libros tras una sola confirmación.
+Future<void> deleteBooks(BuildContext context, List<String> paths) async {
+  if (paths.isEmpty) return;
+  final cs = Theme.of(context).colorScheme;
+  final preview = paths.take(5).map((e) => '• ${p.basenameWithoutExtension(e)}').join('\n');
+  final more = paths.length > 5 ? '\n…y ${paths.length - 5} más' : '';
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      icon: Icon(Icons.delete_outline_rounded, color: cs.error, size: 32),
+      title: Text(paths.length == 1 ? '¿Eliminar 1 libro?' : '¿Eliminar ${paths.length} libros?'),
+      content: SingleChildScrollView(child: Text('$preview$more\n\nSe borrarán de forma permanente.')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: cs.error, foregroundColor: cs.onError),
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Eliminar'),
+        ),
+      ],
+    ),
+  );
+  if (ok != true || !context.mounted) return;
+  var deleted = 0;
+  final errors = <String>[];
+  await runWithProgress(context, 'Eliminando…', paths.length, (i) async {
+    try {
+      await FileOps.delete(paths[i]);
+      deleted++;
+    } catch (e) {
+      errors.add('${p.basename(paths[i])}: ${errorText(e)}');
+    }
+  });
+  if (!context.mounted) return;
+  showSnack(context, '$deleted eliminados');
+  if (errors.isNotEmpty) await _showErrors(context, errors);
+}
+
 // ───────────────────────── Carpetas ─────────────────────────
 
 Future<String?> createFolder(BuildContext context, String parent) async {
+  await FsRules.probe(parent);
+  if (!context.mounted) return null;
   final name = await showDialog<String>(
     context: context,
     builder: (_) => PromptDialog(
@@ -115,10 +228,9 @@ Future<String?> createFolder(BuildContext context, String parent) async {
 
 Future<String?> renameFolder(BuildContext context, String path) async {
   final base = p.basename(path);
-  final result = await showDialog<String>(
-    context: context,
-    builder: (_) => _RenameDialog(initial: base, ext: '', fat: Volumes.of(path).isSd),
-  );
+  await FsRules.probe(p.dirname(path));
+  if (!context.mounted) return null;
+  final result = await askNewName(context, initial: base, ext: '', sd: Volumes.of(path).isSd);
   if (result == null || result.trim() == base || !context.mounted) return null;
   try {
     final np = await FileOps.renameDir(path, result);
@@ -141,9 +253,11 @@ Future<bool> deleteFolder(BuildContext context, String path) async {
     builder: (ctx) => AlertDialog(
       icon: Icon(Icons.folder_delete_outlined, color: cs.error, size: 32),
       title: const Text('¿Eliminar carpeta?'),
-      content: Text(empty
+      content: Text(empty == true
           ? '“${p.basename(path)}” está vacía y se eliminará.'
-          : '“${p.basename(path)}” NO está vacía: se borrará con todo su contenido de forma permanente.'),
+          : empty == null
+              ? 'No se puede leer “${p.basename(path)}”. Si continúas, se borrará con todo lo que contenga.'
+              : '“${p.basename(path)}” NO está vacía: se borrará con todo su contenido de forma permanente.'),
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
         FilledButton(
@@ -170,9 +284,15 @@ Future<bool> deleteFolder(BuildContext context, String path) async {
 // ───────────────────────── Renombrar ─────────────────────────
 
 const _symbols = [
+  '🇪🇸', '🇺🇸', '🇫🇷', '🇩🇪', '🇮🇹', '🇧🇷', '❔', '｜', ';', '？', '∗', '‹', '›',
   '📚', '📖', '⭐', '❤️', '🔥', '✅', '📝', '🔖', '✨', '🎓', '💡', '🌙',
   '★', '♥', '•', '—', '·', '(', ')', '[', ']', '#', '&', '+',
 ];
+
+/// Diálogo para escribir un nombre nuevo (sin extensión).
+Future<String?> askNewName(BuildContext context, {required String initial, required String ext, required bool sd}) {
+  return showDialog<String>(context: context, builder: (_) => _RenameDialog(initial: initial, ext: ext, fat: sd));
+}
 
 class _RenameDialog extends StatefulWidget {
   final String initial;
@@ -235,6 +355,30 @@ class _RenameDialogState extends State<_RenameDialog> {
                 errorText: _error,
                 border: const OutlineInputBorder(),
               ),
+            ),
+            const SizedBox(height: 12),
+            Text('No se pueden usar en el nombre:', style: Theme.of(context).textTheme.labelMedium),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final c in FsRules.forbidden(sd: widget.fat))
+                  Container(
+                    width: 30,
+                    height: 30,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      c,
+                      style: TextStyle(
+                          fontWeight: FontWeight.w800, color: Theme.of(context).colorScheme.onErrorContainer),
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 16),
             Text('Emojis y símbolos', style: Theme.of(context).textTheme.labelMedium),

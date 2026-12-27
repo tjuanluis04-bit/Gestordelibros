@@ -9,13 +9,13 @@ import '../services/volumes.dart';
 import 'prompt_dialog.dart';
 
 /// Devuelve la carpeta destino elegida, o null si se cancela.
-Future<String?> showMoveSheet(BuildContext context, {required String filePath}) {
+Future<String?> showMoveSheet(BuildContext context, {required String filePath, String? label}) {
   return showModalBottomSheet<String>(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (_) => MoveSheet(filePath: filePath),
+    builder: (_) => MoveSheet(filePath: filePath, label: label),
   );
 }
 
@@ -27,7 +27,8 @@ class _Sub {
 
 class MoveSheet extends StatefulWidget {
   final String filePath;
-  const MoveSheet({super.key, required this.filePath});
+  final String? label; // p. ej. "5 libros" al mover varios
+  const MoveSheet({super.key, required this.filePath, this.label});
 
   @override
   State<MoveSheet> createState() => _MoveSheetState();
@@ -269,9 +270,9 @@ class _MoveSheetState extends State<MoveSheet> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('Mover a…', style: tt.titleLarge),
+                Text(widget.label == null ? 'Mover a…' : 'Mover ${widget.label} a…', style: tt.titleLarge),
                 Text(
-                  _isBrowse ? _shown(_dir) : p.basenameWithoutExtension(widget.filePath),
+                  _isBrowse ? _shown(_dir) : (widget.label ?? p.basenameWithoutExtension(widget.filePath)),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),

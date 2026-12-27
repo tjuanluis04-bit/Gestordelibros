@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xml/xml.dart';
 
 import '../services/archive_util.dart';
+import '../services/backup.dart';
 import '../widgets/book_header.dart';
 
 // ───────────────────────── Modelo y parser ─────────────────────────
@@ -310,6 +311,7 @@ class _EpubBookViewState extends State<EpubBookView> {
     if (d == null) return;
     final sp = await SharedPreferences.getInstance();
     await sp.setString(_key(d.id), jsonEncode(_marks.map((m) => {'item': m.item, 'title': m.title}).toList()));
+    Backup.autoSave();
   }
 
   int _currentItem() {

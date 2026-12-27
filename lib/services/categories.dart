@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'backup.dart';
+
 class Category {
   String name;
   List<String> folders;
@@ -34,6 +36,7 @@ class CategoryStore {
   static Future<void> save(List<Category> cats) async {
     final sp = await SharedPreferences.getInstance();
     await sp.setString(_key, jsonEncode(cats.map((c) => c.toJson()).toList()));
+    Backup.autoSave();
   }
 
   /// Actualiza las rutas cuando una carpeta se renombra.

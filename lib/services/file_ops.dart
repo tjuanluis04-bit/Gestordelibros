@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as p;
 
+import 'fs_rules.dart';
 import 'volumes.dart';
 
 const storageRoot = '/storage/emulated/0';
@@ -143,15 +144,15 @@ class FileOps {
   static String? validateName(String n, {bool fat = false}) {
     final t = n.trim();
     if (t.isEmpty) return 'El nombre no puede estar vacío';
-    if (t.contains('/') || t.contains('\u0000')) return 'No se permite el carácter “/”';
-    if (t == '.' || t == '..') return 'Nombre no válido';
-    if (utf8.encode(t).length > 240) return 'Nombre demasiado largo';
-    if (fat) {
-      if (RegExp(r'[\\:*?"<>|]').hasMatch(t)) {
-        return 'La tarjeta SD no admite estos símbolos:  \\ : * ? " < > |';
-      }
-      if (t.endsWith('.')) return 'En la tarjeta SD el nombre no puede terminar en punto';
+    final bad = FsRules.forbidden(sd: fat).where((c) => t.contains(c)).toList();
+    if (t.contains('/') && !bad.contains('/')) bad.add('/');
+    if (bad.isNotEmpty) {
+      return 'No se puede usar: ${bad.join('  ')}${bad.contains('|') ? '  (usa ｜)' : ''}';
     }
+    if (t.contains('\u0000')) return 'Nombre no válido';
+    if (t.startsWith('.')) return 'No puede empezar con punto: quedaría oculto';
+    if (utf8.encode(t).length > 240) return 'Nombre demasiado largo';
+    if (fat && t.endsWith('.')) return 'En la tarjeta SD no puede terminar en punto';
     return null;
   }
 
@@ -210,13 +211,38 @@ class FileOps {
     return target;
   }
 
-  static Future<bool> isEmptyDir(String path) async {
+  /// null = no se pudo leer la carpeta.
+  static Future<bool?> isEmptyDir(String path) async {
     try {
       await for (final _ in Directory(path).list(followLinks: false)) {
         return false;
       }
-    } catch (_) {}
+    } catch (_) {
+      return null;
+    }
     return true;
+  }
+
+  /// Libros de una carpeta (y opcionalmente de sus subcarpetas).
+  static Future<List<String>> collectBooks(String dir, {bool recursive = false}) async {
+    final out = <String>[];
+    final queue = <String>[dir];
+    while (queue.isNotEmpty && out.length < 3000) {
+      final d = queue.removeAt(0);
+      try {
+        await for (final e in Directory(d).list(followLinks: false)) {
+          final name = p.basename(e.path);
+          if (name.startsWith('.')) continue;
+          if (e is Directory) {
+            if (recursive && name != 'Android') queue.add(e.path);
+          } else if (e is File && bookExtensions.contains(p.extension(name).toLowerCase())) {
+            out.add(e.path);
+          }
+        }
+      } catch (_) {}
+    }
+    out.sort(naturalCompare);
+    return out;
   }
 
   static Future<void> deleteDir(String path) => Directory(path).delete(recursive: true);

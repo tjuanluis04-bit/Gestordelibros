@@ -4,11 +4,16 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
+import '../services/backup.dart';
 import '../services/file_ops.dart';
+import '../services/fs_rules.dart';
+import '../services/rename_batch.dart';
 import '../services/shortcuts.dart';
 import '../services/volumes.dart';
 import '../widgets/book_actions.dart';
 import '../widgets/category_sheet.dart';
+import 'auto_rename_screen.dart';
+import 'backup_screen.dart';
 import 'reader_screen.dart';
 
 Color extColor(String ext) {
@@ -43,6 +48,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   final _query = TextEditingController();
   int _token = 0;
   List<String> _shortcuts = [];
+  final Set<String> _selected = {};
+  bool get _selecting => _selected.isNotEmpty;
 
   String? get _root => _sdTab ? Volumes.sd?.root : Volumes.internalRoot;
   bool get _atRoot => _root == null || p.equals(_dir, _root!);
@@ -76,7 +83,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     final ok = await Permission.manageExternalStorage.isGranted || await Permission.storage.isGranted;
     if (!mounted) return;
     setState(() => _access = ok);
-    if (ok) _load();
+    if (ok) {
+      _load();
+      _offerRestore();
+    }
   }
 
   Future<void> _requestAccess() async {
@@ -106,6 +116,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         _loading = false;
       });
       _computeCounts(token, r.where((e) => e.isDir).toList());
+      FsRules.probe(_dir);
     } catch (e) {
       if (!mounted || token != _token) return;
       setState(() {
@@ -141,6 +152,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       _sdTab = sd;
       _dir = dir;
       _searching = false;
+      _selected.clear();
     });
     _load();
   }
@@ -152,6 +164,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       _dir = (sd ? Volumes.sd?.root : null) ?? Volumes.internalRoot;
       _query.clear();
       _searching = false;
+      _selected.clear();
     });
     _load();
   }
@@ -179,6 +192,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
 
   Future<void> _open(Entry e) async {
     if (e.isDir) return _goTo(e.path);
+    if (_selecting) return _toggle(e.path);
     final files = _visible.where((x) => !x.isDir).map((x) => x.path).toList();
     await Navigator.push(
       context,
@@ -195,7 +209,105 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         if (await moveBook(context, e.path) != null) _load();
       case 'delete':
         if (await deleteBook(context, e.path)) _load();
+      case 'auto':
+        await _autoRename([e.path]);
     }
+  }
+
+  // ── selección y renombrado automático ──
+  void _toggle(String path) {
+    setState(() {
+      if (!_selected.remove(path)) _selected.add(path);
+    });
+  }
+
+  Future<void> _autoRename(List<String> paths) async {
+    if (paths.isEmpty) {
+      showSnack(context, 'No hay libros para renombrar');
+      return;
+    }
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => AutoRenameScreen(paths: paths)));
+    if (!mounted) return;
+    setState(_selected.clear);
+    _load();
+  }
+
+  Future<void> _autoRenameFolder(String dir) async {
+    final recursive = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('Renombrar automático'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const ListTile(leading: Icon(Icons.folder_rounded), title: Text('Solo esta carpeta')),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const ListTile(leading: Icon(Icons.account_tree_rounded), title: Text('Incluir subcarpetas')),
+          ),
+        ],
+      ),
+    );
+    if (recursive == null || !mounted) return;
+    final files = await FileOps.collectBooks(dir, recursive: recursive);
+    if (!mounted) return;
+    await _autoRename(files);
+  }
+
+  Future<void> _moveSelected() async {
+    await moveBooks(context, _selected.toList());
+    if (!mounted) return;
+    setState(_selected.clear);
+    _load();
+  }
+
+  Future<void> _deleteSelected() async {
+    await deleteBooks(context, _selected.toList());
+    if (!mounted) return;
+    setState(_selected.clear);
+    _load();
+  }
+
+  Future<void> _openBackup() async {
+    final restored = await Navigator.push<bool>(context, MaterialPageRoute(builder: (_) => const BackupScreen()));
+    if (restored == true && mounted) {
+      await _loadShortcuts();
+      _load();
+    }
+  }
+
+  /// Tras reinstalar, ofrece recuperar la copia automática.
+  Future<void> _offerRestore() async {
+    try {
+      final b = await Backup.pendingRestore();
+      if (b == null || !mounted) return;
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Hay una copia de seguridad'),
+          content: Text('Del ${formatDate(b.date)}: ${b.categories} categorías y ${b.shortcuts} atajos. ¿La restauro?'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('No')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Restaurar')),
+          ],
+        ),
+      );
+      if (yes == true) {
+        await Backup.restore(b.path, merge: true);
+        await _loadShortcuts();
+        if (mounted) showSnack(context, 'Copia restaurada');
+      } else if (yes == false) {
+        await Backup.markChecked();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _undoAutoRename() async {
+    final n = await RenameHistory.undo();
+    if (!mounted) return;
+    showSnack(context, n == 0 ? 'No hay renombrados que deshacer' : 'Se restauraron $n nombres');
+    _load();
   }
 
   // ── carpetas ──
@@ -219,6 +331,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             ),
             const Divider(height: 1),
             ListTile(
+                leading: const Icon(Icons.auto_fix_high_rounded),
+                title: const Text('Renombrar automático su contenido'),
+                onTap: () => Navigator.pop(ctx, 'auto')),
+            ListTile(
                 leading: const Icon(Icons.label_outline_rounded),
                 title: const Text('Categorizar'),
                 onTap: () => Navigator.pop(ctx, 'cat')),
@@ -240,6 +356,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     );
     if (action == null || !mounted) return;
     switch (action) {
+      case 'auto':
+        await _autoRenameFolder(e.path);
       case 'cat':
         await showCategorizeSheet(context, e.path);
       case 'shortcut':
@@ -277,10 +395,12 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return PopScope(
-      canPop: _atRoot && !_searching,
+      canPop: _atRoot && !_searching && !_selecting,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        if (_searching) {
+        if (_selecting) {
+          setState(_selected.clear);
+        } else if (_searching) {
           _query.clear();
           setState(() => _searching = false);
         } else {
@@ -288,44 +408,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
         }
       },
       child: Scaffold(
-        appBar: AppBar(
-          title: _searching
-              ? TextField(
-                  controller: _query,
-                  autofocus: true,
-                  onChanged: (_) => setState(() {}),
-                  decoration: const InputDecoration(hintText: 'Buscar en esta carpeta…', border: InputBorder.none),
-                )
-              : Text(_atRoot ? 'Mis libros' : p.basename(_dir), overflow: TextOverflow.ellipsis),
-          leading: !_atRoot && !_searching
-              ? IconButton(icon: const Icon(Icons.arrow_back_rounded), onPressed: _up)
-              : null,
-          actions: [
-            IconButton(
-              icon: Icon(_searching ? Icons.close_rounded : Icons.search_rounded),
-              tooltip: 'Buscar',
-              onPressed: () {
-                _query.clear();
-                setState(() => _searching = !_searching);
-              },
-            ),
-            PopupMenuButton<SortMode>(
-              icon: const Icon(Icons.sort_rounded),
-              tooltip: 'Ordenar',
-              initialValue: _sort,
-              onSelected: (m) {
-                _sort = m;
-                _load();
-              },
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: SortMode.name, child: Text('Nombre')),
-                PopupMenuItem(value: SortMode.date, child: Text('Más recientes')),
-                PopupMenuItem(value: SortMode.size, child: Text('Tamaño')),
-              ],
-            ),
-          ],
-        ),
-        floatingActionButton: (_access == true && _root != null)
+        appBar: _selecting ? _selectionBar() : _normalBar(),
+        bottomNavigationBar: _selecting ? _selectionActions() : null,
+        floatingActionButton: (_access == true && _root != null && !_selecting)
             ? FloatingActionButton(
                 onPressed: _newFolder,
                 tooltip: 'Nueva carpeta',
@@ -333,6 +418,109 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
               )
             : null,
         body: _body(cs),
+      ),
+    );
+  }
+
+  PreferredSizeWidget _normalBar() {
+    return AppBar(
+      title: _searching
+          ? TextField(
+              controller: _query,
+              autofocus: true,
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(hintText: 'Buscar en esta carpeta…', border: InputBorder.none),
+            )
+          : Text(_atRoot ? 'Mis libros' : p.basename(_dir), overflow: TextOverflow.ellipsis),
+      leading: !_atRoot && !_searching
+          ? IconButton(icon: const Icon(Icons.arrow_back_rounded), onPressed: _up)
+          : null,
+      actions: [
+        IconButton(
+          icon: Icon(_searching ? Icons.close_rounded : Icons.search_rounded),
+          tooltip: 'Buscar',
+          onPressed: () {
+            _query.clear();
+            setState(() => _searching = !_searching);
+          },
+        ),
+        if (_access == true && _root != null)
+          IconButton(
+            icon: const Icon(Icons.auto_fix_high_rounded),
+            tooltip: 'Renombrar automático la carpeta',
+            onPressed: () => _autoRenameFolder(_dir),
+          ),
+        PopupMenuButton<String>(
+          onSelected: (v) {
+            if (v == 'undo') {
+              _undoAutoRename();
+              return;
+            }
+            if (v == 'backup') {
+              _openBackup();
+              return;
+            }
+            _sort = SortMode.values.byName(v);
+            _load();
+          },
+          itemBuilder: (_) => [
+            CheckedPopupMenuItem(value: 'name', checked: _sort == SortMode.name, child: const Text('Por nombre')),
+            CheckedPopupMenuItem(value: 'date', checked: _sort == SortMode.date, child: const Text('Más recientes')),
+            CheckedPopupMenuItem(value: 'size', checked: _sort == SortMode.size, child: const Text('Por tamaño')),
+            const PopupMenuDivider(),
+            const PopupMenuItem(value: 'undo', child: Text('Deshacer renombrado automático')),
+            const PopupMenuItem(value: 'backup', child: Text('Copia de seguridad')),
+          ],
+        ),
+      ],
+    );
+  }
+
+  PreferredSizeWidget _selectionBar() {
+    return AppBar(
+      leading: IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => setState(_selected.clear)),
+      title: Text('${_selected.length} seleccionados'),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.select_all_rounded),
+          tooltip: 'Seleccionar todos',
+          onPressed: () => setState(() => _selected.addAll(_visible.where((e) => !e.isDir).map((e) => e.path))),
+        ),
+        const SizedBox(width: 4),
+      ],
+    );
+  }
+
+  Widget _selectionActions() {
+    final cs = Theme.of(context).colorScheme;
+    Widget action(IconData icon, String label, VoidCallback onTap, {Color? color}) => Expanded(
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(16),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, color: color ?? cs.primary),
+                  const SizedBox(height: 4),
+                  Text(label, style: TextStyle(color: color)),
+                ],
+              ),
+            ),
+          ),
+        );
+    return Material(
+      color: cs.surfaceContainer,
+      child: SafeArea(
+        top: false,
+        child: Row(
+          children: [
+            action(Icons.auto_fix_high_rounded, 'Renombrar', () => _autoRename(_selected.toList())),
+            action(Icons.drive_file_move_rounded, 'Mover', _moveSelected),
+            action(Icons.delete_outline_rounded, 'Eliminar', _deleteSelected, color: cs.error),
+          ],
+        ),
       ),
     );
   }
@@ -555,7 +743,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             return Padding(
               padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
               child: Text(
-                '$books libros · $folders carpetas',
+                '$books libros · $folders carpetas${books > 0 && !_selecting ? ' · mantén presionado un libro para elegir varios' : ''}',
                 style: Theme.of(context).textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant),
               ),
             );
@@ -564,7 +752,9 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
           return _EntryTile(
             entry: e,
             onTap: () => _open(e),
-            onLongPress: e.isDir ? () => _folderMenu(e) : null,
+            onLongPress: e.isDir ? () => _folderMenu(e) : () => _toggle(e.path),
+            selecting: _selecting,
+            selected: _selected.contains(e.path),
             onAction: (a) => _onAction(a, e),
           );
         },
@@ -578,7 +768,16 @@ class _EntryTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final void Function(String) onAction;
-  const _EntryTile({required this.entry, required this.onTap, required this.onLongPress, required this.onAction});
+  final bool selecting;
+  final bool selected;
+  const _EntryTile({
+    required this.entry,
+    required this.onTap,
+    required this.onLongPress,
+    required this.onAction,
+    required this.selecting,
+    required this.selected,
+  });
 
   String _plural(int n) => '$n ${n == 1 ? 'libro' : 'libros'}';
 
@@ -648,7 +847,7 @@ class _EntryTile extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Material(
-        color: cs.surfaceContainerLow,
+        color: selected ? cs.primaryContainer : cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(18),
         child: InkWell(
           borderRadius: BorderRadius.circular(18),
@@ -692,10 +891,16 @@ class _EntryTile extends StatelessWidget {
                 ),
                 if (entry.isDir)
                   const Padding(padding: EdgeInsets.all(12), child: Icon(Icons.chevron_right_rounded))
+                else if (selecting)
+                  Checkbox(value: selected, onChanged: (_) => onTap())
                 else
                   PopupMenuButton<String>(
                     onSelected: onAction,
                     itemBuilder: (_) => [
+                      const PopupMenuItem(
+                          value: 'auto',
+                          child: ListTile(
+                              leading: Icon(Icons.auto_fix_high_rounded), title: Text('Renombrar automático'))),
                       const PopupMenuItem(
                           value: 'rename',
                           child: ListTile(leading: Icon(Icons.edit_rounded), title: Text('Renombrar'))),
